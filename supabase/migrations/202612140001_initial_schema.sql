@@ -1,5 +1,5 @@
 -- ReputePro Kenya initial database schema
--- Run in Supabase SQL Editor. Row Level Security is enabled on every customer table.
+-- Run once in Supabase SQL Editor. Row Level Security is enabled on customer tables.
 
 create extension if not exists pgcrypto;
 
@@ -84,6 +84,20 @@ alter table public.business_members enable row level security;
 alter table public.reviews enable row level security;
 alter table public.review_replies enable row level security;
 
+-- Drop named policies first so this migration can safely be re-run.
+drop policy if exists "Users can read their own profile" on public.profiles;
+drop policy if exists "Users can create their own profile" on public.profiles;
+drop policy if exists "Users can update their own profile" on public.profiles;
+drop policy if exists "Members can read their businesses" on public.businesses;
+drop policy if exists "Authenticated users can create businesses" on public.businesses;
+drop policy if exists "Business admins can update businesses" on public.businesses;
+drop policy if exists "Members can view business membership" on public.business_members;
+drop policy if exists "Business members can view reviews" on public.reviews;
+drop policy if exists "Business admins can manage reviews" on public.reviews;
+drop policy if exists "Business members can view replies" on public.review_replies;
+drop policy if exists "Business members can create replies" on public.review_replies;
+drop policy if exists "Reply authors and admins can update replies" on public.review_replies;
+
 create policy "Users can read their own profile"
 on public.profiles for select to authenticated
 using (id = auth.uid());
@@ -108,11 +122,11 @@ create policy "Business admins can update businesses"
 on public.businesses for update to authenticated
 using (exists (
   select 1 from public.business_members bm
-  where bm.business_id = id and bm.user_id = auth.uid() and bm.role in ('owner','admin')
+  where bm.business_id = businesses.id and bm.user_id = auth.uid() and bm.role in ('owner','admin')
 ))
 with check (exists (
   select 1 from public.business_members bm
-  where bm.business_id = id and bm.user_id = auth.uid() and bm.role in ('owner','admin')
+  where bm.business_id = businesses.id and bm.user_id = auth.uid() and bm.role in ('owner','admin')
 ));
 
 create policy "Members can view business membership"
@@ -127,7 +141,7 @@ create policy "Business admins can manage reviews"
 on public.reviews for all to authenticated
 using (exists (
   select 1 from public.business_members bm
-  where bm.business_id = businesses.id and bm.user_id = auth.uid() and bm.role in ('owner','admin')
+  where bm.business_id = reviews.business_id and bm.user_id = auth.uid() and bm.role in ('owner','admin')
 ))
 with check (exists (
   select 1 from public.business_members bm
@@ -140,7 +154,14 @@ using (public.is_business_member(business_id));
 
 create policy "Business members can create replies"
 on public.review_replies for insert to authenticated
-with check (public.is_business_member(business_id) and author_id = auth.uid());
+with check (
+  public.is_business_member(business_id)
+  and author_id = auth.uid()
+  and exists (
+    select 1 from public.reviews r
+    where r.id = review_id and r.business_id = business_id
+  )
+);
 
 create policy "Reply authors and admins can update replies"
 on public.review_replies for update to authenticated
@@ -150,8 +171,13 @@ using (
     where bm.business_id = review_replies.business_id and bm.user_id = auth.uid() and bm.role in ('owner','admin')
   )
 )
-with check (public.is_business_member(business_id));
-
+with check (
+  public.is_business_member(business_id)
+  and exists (
+    select 1 from public.reviews r
+    where r.id = review_id and r.business_id = business_id
+  )
+);
 
 -- Automatically make the creator an owner of a newly created business.
 create or replace function public.add_business_creator_as_owner()
@@ -159,19 +185,19 @@ returns trigger
 language plpgsql
 security definer
 set search_path = public
-as $
+as $$
 begin
   insert into public.business_members (business_id, user_id, role)
   values (new.id, new.created_by, 'owner')
   on conflict (business_id, user_id) do nothing;
   return new;
 end;
-$;
+$$;
 
 drop trigger if exists on_business_created on public.businesses;
 create trigger on_business_created
 after insert on public.businesses
-for each row execute procedure public.add_business_creator_as_owner();
+for each row execute function public.add_business_creator_as_owner();
 
 -- New signups receive a profile row automatically.
 create or replace function public.handle_new_user()
@@ -190,4 +216,4 @@ $$;
 drop trigger if exists on_auth_user_created on auth.users;
 create trigger on_auth_user_created
 after insert on auth.users
-for each row execute procedure public.handle_new_user();
+for each row execute function public.handle_new_user();
